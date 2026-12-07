@@ -199,6 +199,13 @@ id = "agent-lifecycle-session"
 text = "Agent exit removes binding and cgroup; events carry the session id"
 tests = ["vm:agent_exit_removes_binding_and_cgroup", "vm:agent_session_id_in_events"]
 
+[[criterion]]
+phase = "5"
+id = "agent-max-runtime"
+text = "rk run --max-runtime stops the agent and every process it started at the limit"
+tests = ["vm:agent_max_runtime_stops_agent_and_children", "unit:expires_at_the_deadline_not_before",
+         "unit:run_exit_status_is_124_only_when_the_limit_fired"]
+
 # ---- Phase 5b: Kubernetes ------------------------------------------------
 
 [[criterion]]

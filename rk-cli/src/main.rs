@@ -38,6 +38,10 @@ enum Commands {
         /// Session id for audit and attestation linkage
         #[arg(long, env = "RK_SESSION_ID")]
         session: Option<String>,
+        /// Stop the agent and every process it started after 30s, 15m,
+        /// 2h, 1d, ...; `rk run` then exits 124
+        #[arg(long, value_name = "DURATION")]
+        max_runtime: Option<String>,
         /// Command and arguments to execute
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
@@ -195,8 +199,9 @@ fn main() -> ExitCode {
         Commands::Run {
             profile,
             session,
+            max_runtime,
             cmd,
-        } => run_agent(&profile, session.as_deref(), &cmd),
+        } => run_agent(&profile, session.as_deref(), max_runtime.as_deref(), &cmd),
         Commands::Policy { command } => match run_policy(command) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -508,7 +513,35 @@ fn run_audit_verify(
     Ok(r.ok())
 }
 
-fn run_agent(profile: &str, session: Option<&str>, cmd: &[String]) -> ExitCode {
+/// `rk run`'s exit status when the agent reached its max runtime, as
+/// `timeout(1)` uses.
+const EXIT_MAX_RUNTIME: u8 = 124;
+
+/// `rk run`'s exit status for how the agent ended.
+fn run_exit_status(exit: rk_agentd::RunExit) -> u8 {
+    if exit.timed_out {
+        EXIT_MAX_RUNTIME
+    } else {
+        u8::try_from(exit.exit_code).unwrap_or(1)
+    }
+}
+
+fn run_agent(
+    profile: &str,
+    session: Option<&str>,
+    max_runtime_text: Option<&str>,
+    cmd: &[String],
+) -> ExitCode {
+    let max_runtime = match max_runtime_text
+        .map(|text| time::parse_duration_ms("--max-runtime", text))
+        .transpose()
+    {
+        Ok(ms) => ms.map(|ms| Duration::from_millis(ms.unsigned_abs())),
+        Err(e) => {
+            eprintln!("rk run: {e:#}");
+            return ExitCode::from(2);
+        }
+    };
     let client = match Client::connect(None) {
         Ok(c) => c,
         Err(e) => {
@@ -520,8 +553,16 @@ fn run_agent(profile: &str, session: Option<&str>, cmd: &[String]) -> ExitCode {
     let env = std::env::vars().collect::<Vec<_>>();
     let cwd_buf = std::env::current_dir().ok();
     let cwd_str = cwd_buf.as_deref().and_then(|p| p.to_str());
-    match client.run(profile, session, cwd_str, cmd, &env) {
-        Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+    match client.run(profile, session, cwd_str, cmd, &env, max_runtime) {
+        Ok(exit) => {
+            if exit.timed_out {
+                eprintln!(
+                    "rk run: agent stopped after its max runtime ({})",
+                    max_runtime_text.unwrap_or_default().trim()
+                );
+            }
+            ExitCode::from(run_exit_status(exit))
+        }
         Err(e) => {
             eprintln!("rk run error: {e:#}");
             ExitCode::FAILURE
@@ -724,6 +765,21 @@ fn yes_no(v: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_exit_status_is_124_only_when_the_limit_fired() {
+        let exit = |exit_code, timed_out| rk_agentd::RunExit {
+            exit_code,
+            timed_out,
+        };
+        assert_eq!(run_exit_status(exit(0, false)), 0);
+        assert_eq!(run_exit_status(exit(3, false)), 3);
+        // Killed by the limit: SIGKILL, reported as 128 + 9.
+        assert_eq!(run_exit_status(exit(137, true)), 124);
+        // Killed some other way.
+        assert_eq!(run_exit_status(exit(137, false)), 137);
+        assert_eq!(run_exit_status(exit(-1, false)), 1);
+    }
 
     #[test]
     fn filters_by_since() {

@@ -23,6 +23,10 @@ pub enum Request {
         cwd: Option<String>,
         cmd: Vec<String>,
         env: Vec<(String, String)>,
+        /// Stop the agent's whole cgroup after this many milliseconds
+        /// (`rk run --max-runtime`). Absent from older clients.
+        #[serde(default)]
+        max_runtime_ms: Option<u64>,
     },
     /// Apply policy text atomically, or perform dry-run validation.
     Apply { policy_text: String, dry_run: bool },
@@ -59,8 +63,14 @@ pub enum Response {
         pid: u32,
         cgroup_id: u64,
     },
-    /// Agent main process has exited.
-    RunExited { exit_code: i32 },
+    /// Agent main process has exited. `timed_out`: the daemon stopped the
+    /// agent because it reached its `max_runtime_ms`. Absent from older
+    /// daemons.
+    RunExited {
+        exit_code: i32,
+        #[serde(default)]
+        timed_out: bool,
+    },
     /// Policy applied successfully.
     ApplySuccess { report: ApplyReportData },
     /// Dry run completed successfully.
@@ -304,6 +314,7 @@ mod tests {
             cwd: Some("/home/agent/workspace".into()),
             cmd: vec!["python".into(), "agent.py".into()],
             env: vec![("KEY".into(), "VAL".into())],
+            max_runtime_ms: Some(7_200_000),
         };
         let json = serde_json::to_string(&req).unwrap();
         let decoded: Request = serde_json::from_str(&json).unwrap();
@@ -323,6 +334,31 @@ mod tests {
         assert_eq!(req, decoded);
     }
 
+    /// `rk` and `rk-sensor` can be upgraded separately: messages without
+    /// the max-runtime fields still decode, as no limit and not timed out.
+    #[test]
+    fn messages_without_max_runtime_fields_decode() {
+        let req: Request = serde_json::from_str(
+            r#"{"Run":{"profile":"p","session":null,"cwd":null,"cmd":["true"],"env":[]}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            req,
+            Request::Run {
+                max_runtime_ms: None,
+                ..
+            }
+        ));
+        let resp: Response = serde_json::from_str(r#"{"RunExited":{"exit_code":3}}"#).unwrap();
+        assert_eq!(
+            resp,
+            Response::RunExited {
+                exit_code: 3,
+                timed_out: false
+            }
+        );
+    }
+
     #[test]
     fn response_serde_roundtrip() {
         let resp = Response::RunStarted {
@@ -334,7 +370,10 @@ mod tests {
         let decoded: Response = serde_json::from_str(&json).unwrap();
         assert_eq!(resp, decoded);
 
-        let resp = Response::RunExited { exit_code: 0 };
+        let resp = Response::RunExited {
+            exit_code: 137,
+            timed_out: true,
+        };
         let json = serde_json::to_string(&resp).unwrap();
         let decoded: Response = serde_json::from_str(&json).unwrap();
         assert_eq!(resp, decoded);

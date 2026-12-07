@@ -1,4 +1,5 @@
-//! Time utilities for `rk-cli`: duration parsing for `--since`.
+//! Time utilities for `rk-cli`: duration parsing for `--since` and
+//! `--max-runtime`.
 
 use anyhow::{anyhow, Result};
 
@@ -7,8 +8,13 @@ use anyhow::{anyhow, Result};
 /// window would put the cutoff at or after now and silently match nothing.
 /// A window too long to represent is an error rather than an overflow.
 pub fn parse_since(text: &str) -> Result<i64> {
+    parse_duration_ms("--since", text)
+}
+
+/// [`parse_since`] for any flag: `flag` names it in the errors.
+pub fn parse_duration_ms(flag: &str, text: &str) -> Result<i64> {
     let text = text.trim();
-    let malformed = || anyhow!("--since {text}: expected a positive number and s, m, h or d");
+    let malformed = || anyhow!("{flag} {text}: expected a positive number and s, m, h or d");
     if !text.is_ascii() || text.len() < 2 {
         return Err(malformed());
     }
@@ -23,7 +29,7 @@ pub fn parse_since(text: &str) -> Result<i64> {
         "d" => 86_400_000,
         _ => return Err(malformed()),
     };
-    let too_long = || anyhow!("--since {text}: too long a window");
+    let too_long = || anyhow!("{flag} {text}: too long");
     let n: i64 = num.parse().map_err(|_| too_long())?;
     if n == 0 {
         return Err(malformed());
@@ -46,6 +52,17 @@ mod tests {
         assert!(parse_since("").is_err());
         assert!(parse_since("m").is_err());
         assert!(parse_since("10").is_err());
+    }
+
+    #[test]
+    fn errors_name_the_flag() {
+        let err = parse_duration_ms("--max-runtime", "0s")
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("--max-runtime 0s:"), "{err}");
+        assert_eq!(parse_duration_ms("--max-runtime", "2h").unwrap(), 7_200_000);
+        let err = parse_since("2w").unwrap_err().to_string();
+        assert!(err.starts_with("--since 2w:"), "{err}");
     }
 
     #[test]

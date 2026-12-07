@@ -8,13 +8,14 @@ pub mod auth;
 pub mod cgroup;
 pub mod client;
 pub mod launcher;
+pub mod limit;
 pub mod protocol;
 pub mod registry;
 pub mod server;
 pub mod trace;
 
 pub use auth::{check_launchable_by, check_policy_admin, get_peer_cred, PeerCred};
-pub use client::{ApplyOutcome, Client};
+pub use client::{ApplyOutcome, Client, RunExit};
 pub use launcher::{spawn_in_cgroup, verify_agent_privileges, SpawnContext};
 pub use protocol::{
     AgentPrivilegeChecks, AgentStatusInfo, ApplyReportData, CapabilityStatus, DaemonStatus,

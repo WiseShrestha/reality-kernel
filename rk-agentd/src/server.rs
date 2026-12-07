@@ -8,7 +8,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use rk_policy::net::{Profile, K8S_PROFILE_ANNOTATION, K8S_SESSION_ANNOTATION};
@@ -22,6 +22,7 @@ use crate::auth::{
 };
 use crate::cgroup::{create_agent_cgroup, drain_and_remove_cgroup, kill_cgroup, open_cgroup_dir};
 use crate::launcher::{pidfd_open, signal_process, spawn_in_cgroup};
+use crate::limit::RunLimit;
 use crate::protocol::{
     recv_request, send_response, ApplyReportData, CapabilityStatus, DryRunData, Request, Response,
     MAX_MESSAGE_SIZE,
@@ -532,6 +533,7 @@ async fn handle_connection(
             cwd,
             cmd,
             env,
+            max_runtime_ms,
         } => {
             let run_ctx = RunContext {
                 client,
@@ -541,6 +543,7 @@ async fn handle_connection(
                 cwd,
                 cmd,
                 env,
+                max_runtime_ms,
                 passed_fds: fds,
             };
             handle_run(run_ctx, handler, registry, config).await
@@ -752,6 +755,7 @@ struct RunContext {
     cwd: Option<String>,
     cmd: Vec<String>,
     env: Vec<(String, String)>,
+    max_runtime_ms: Option<u64>,
     passed_fds: Vec<OwnedFd>,
 }
 
@@ -761,6 +765,14 @@ async fn handle_run(
     registry: Arc<AgentRegistry>,
     config: Arc<ServerConfig>,
 ) -> Result<()> {
+    // A malformed limit is refused before anything is created.
+    if let Err(e) = RunLimit::from_request(ctx.max_runtime_ms, Instant::now()) {
+        let resp = Response::Error {
+            message: format!("{e:#}"),
+        };
+        return send_response(ctx.client.as_raw_fd(), &resp);
+    }
+
     // 1. Authorisation and validation
     let (_profile_def, rel_cgroup, cgroup_path, cgroup_id, cgroup_dir_fd) = {
         let mut handler_lock = handler.lock().await;
@@ -884,6 +896,10 @@ async fn handle_run(
         }
     };
     let pidfd = pidfd.map(Arc::new);
+    // The limit counts from the spawn. Validated above, so this cannot fail.
+    let limit = RunLimit::from_request(ctx.max_runtime_ms, Instant::now())
+        .ok()
+        .flatten();
 
     // Fail closed: an agent that cannot be shown to be in its cgroup may be
     // ungoverned. clone3 guarantees placement, so a mismatch means a launcher
@@ -950,6 +966,7 @@ async fn handle_run(
         let client_fd = client.as_raw_fd();
         let mut status = 0;
         let mut exit_code = 1;
+        let mut timed_out = false;
 
         // Loop waitpid while checking for incoming client signals
         loop {
@@ -966,6 +983,26 @@ async fn handle_run(
                 let err = std::io::Error::last_os_error();
                 if err.raw_os_error() != Some(libc::EINTR) {
                     break;
+                }
+            }
+
+            // `rk run --max-runtime`: the limit ends every process in the
+            // agent's cgroup, its children included; the main process is
+            // then reaped above on a later pass. The kill repeats on every
+            // pass until then, in case a process forked past the
+            // `cgroup.procs` fallback.
+            if let Some(limit) = &limit {
+                if timed_out || limit.expired(Instant::now()) {
+                    if !timed_out {
+                        timed_out = true;
+                        warn!(
+                            agent_id = %agent_id,
+                            pid,
+                            limit_ms = u64::try_from(limit.limit().as_millis()).unwrap_or(u64::MAX),
+                            "agent reached its max runtime; stopping its cgroup"
+                        );
+                    }
+                    let _ = kill_cgroup(&cgroup_path_clone);
                 }
             }
 
@@ -1012,7 +1049,10 @@ async fn handle_run(
         let _ = drain_and_remove_cgroup(&cgroup_path_clone, Duration::from_secs(2));
 
         // d. Send exit notification to client
-        let exit_resp = Response::RunExited { exit_code };
+        let exit_resp = Response::RunExited {
+            exit_code,
+            timed_out,
+        };
         let _ = send_response(client_fd, &exit_resp);
         drop(client);
     });

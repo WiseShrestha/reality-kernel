@@ -91,6 +91,17 @@ needs a human: secret files the agent read (they stay denied), interpreters
 sockets or TUN/TAP attempts, and executables it could not locate (add
 `--search DIR` for the agent's own tools). It never applies anything.
 
+To bound how long an agent may run, add `--max-runtime` (`30s`, `15m`,
+`2h`, `1d`):
+
+```sh
+rk run --profile agent --max-runtime 2h -- <the agent's usual command>
+```
+
+At the limit the daemon kills every process in the agent's cgroup, its
+children included, and `rk run` exits 124, as `timeout(1)` does. The agent
+gets no warning signal first.
+
 ## 5. Enforce (the human's step)
 
 Show the user `agent.toml` and the diff. Once they approve:
@@ -107,6 +118,11 @@ legitimate breaks, go back to AUDIT (`mode = "audit"`), run the agent again,
 and suggest again.
 
 ## Limits to tell the user
+
+- `--max-runtime` is set by whoever runs `rk run`: it bounds that agent,
+  not every agent of a profile. The limit is held in memory by the
+  `rk-sensor` that launched the agent: if the sensor restarts while the
+  agent runs, the agent keeps running without a limit.
 
 - Rules are by IP address until hostname rules arrive (v0.4.0,
   [ROADMAP.md](../ROADMAP.md)): a service behind a CDN can change address and

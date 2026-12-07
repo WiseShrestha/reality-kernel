@@ -16,6 +16,9 @@ and container image. The format follows
   default; `rk audit verify --pqc-pubkey` pins PQC keys across a rotation.
   Fully additive: a log with no PQC key behaves exactly as before.
   (docs/design/phase-17.md)
+- `rk run --max-runtime 2h` stops the agent and every process it started
+  once it has run that long; `rk run` then exits 124. Older `rk` and
+  `rk-sensor` versions still talk to each other: the limit is just absent.
 
 ### Fixed
 

@@ -5,6 +5,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
@@ -14,6 +15,15 @@ use crate::protocol::{
 };
 
 /// Client connection to the agent daemon socket.
+/// How an agent launched with [`Client::run`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunExit {
+    /// The main process's exit status, or 128 + the signal that ended it.
+    pub exit_code: i32,
+    /// The daemon stopped the agent because it reached its max runtime.
+    pub timed_out: bool,
+}
+
 pub struct Client {
     sock: OwnedFd,
 }
@@ -68,7 +78,9 @@ impl Client {
         Ok(Self { sock })
     }
 
-    /// Launch a governed agent, forward signals, and wait for its exit code.
+    /// Launch a governed agent, forward signals, and wait for it to exit.
+    /// With `max_runtime`, the daemon stops the agent's whole cgroup once it
+    /// has run that long.
     pub fn run(
         &self,
         profile: &str,
@@ -76,13 +88,15 @@ impl Client {
         cwd: Option<&str>,
         cmd: &[String],
         env: &[(String, String)],
-    ) -> Result<i32> {
+        max_runtime: Option<Duration>,
+    ) -> Result<RunExit> {
         let req = Request::Run {
             profile: profile.to_string(),
             session: session.map(str::to_string),
             cwd: cwd.map(str::to_string),
             cmd: cmd.to_vec(),
             env: env.to_vec(),
+            max_runtime_ms: max_runtime.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
         };
 
         // Pass current process stdin, stdout, and stderr
@@ -152,10 +166,16 @@ impl Client {
         // Wait for RunExited message
         loop {
             match recv_response(self.sock.as_raw_fd(), &mut buf)? {
-                Some(Response::RunExited { exit_code }) => {
+                Some(Response::RunExited {
+                    exit_code,
+                    timed_out,
+                }) => {
                     exited.store(true, Ordering::Relaxed);
                     let _ = signal_thread.join();
-                    return Ok(exit_code);
+                    return Ok(RunExit {
+                        exit_code,
+                        timed_out,
+                    });
                 }
                 Some(Response::Error { message }) => {
                     exited.store(true, Ordering::Relaxed);

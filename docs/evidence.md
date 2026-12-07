@@ -248,6 +248,14 @@ Agent exit removes binding and cgroup; events carry the session id
 - `agent_exit_removes_binding_and_cgroup` (VM suite, every kernel)
 - `agent_session_id_in_events` (VM suite, every kernel)
 
+### agent-max-runtime
+
+rk run --max-runtime stops the agent and every process it started at the limit
+
+- `agent_max_runtime_stops_agent_and_children` (VM suite, every kernel)
+- `expires_at_the_deadline_not_before` (Rust test)
+- `run_exit_status_is_124_only_when_the_limit_fired` (Rust test)
+
 ## Phase 5b
 
 ### k8s-first-instruction

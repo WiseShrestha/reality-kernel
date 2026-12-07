@@ -133,6 +133,7 @@ pub fn run_probe(args: &[String]) -> i32 {
         ("connect", [addr, expect]) => probe_connect(addr, expect),
         ("paced", [addr, count, pace_us]) => probe_paced(addr, count, pace_us),
         ("hold", [ms]) => probe_hold(ms),
+        ("family", [ms]) => probe_family(ms),
         ("control", [profile]) => probe_control(profile),
         ("learn", [addr, bin, secret]) => probe_learn(addr, bin, secret),
         ("enforced", [addr, bin, secret, unread, denied_addr, denied_bin]) => {
@@ -383,6 +384,28 @@ fn probe_hold(ms: &str) -> Result<()> {
     Ok(())
 }
 
+/// Starts a child that holds for `ms` too, prints its pid, then holds: the
+/// child outlives a kill aimed at this process alone.
+fn probe_family(ms: &str) -> Result<()> {
+    print_ident()?;
+    let child = Command::new(std::env::current_exe()?)
+        .args([PROBE_FLAG, "hold", ms])
+        .stdout(Stdio::null())
+        .spawn()
+        .context("spawn child")?;
+    println!("child pid={}", child.id());
+    thread::sleep(Duration::from_millis(ms.parse().context("ms")?));
+    Ok(())
+}
+
+/// Whether `pid` is a live process (not gone, not a zombie).
+fn alive(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit_once(')')
+            .is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z'))
+    })
+}
+
 /// A governed agent talks to the agentd socket directly (the kernel hooks do
 /// not classify `AF_UNIX`). Every request must be refused because the caller
 /// is governed, not merely because its uid lacks a right: `profile` is
@@ -405,8 +428,8 @@ fn probe_control(profile: &str) -> Result<()> {
     refused_as_governed(
         &format!("run --profile {profile}"),
         client()?
-            .run(profile, None, None, &cmd, &[])
-            .map(|code| format!("relaunched, exit {code}")),
+            .run(profile, None, None, &cmd, &[], None)
+            .map(|exit| format!("relaunched, exit {}", exit.exit_code)),
     )?;
     refused_as_governed("status", client()?.status().map(|s| format!("{s:?}")))?;
     refused_as_governed("rollback", client()?.rollback().map(|r| format!("{r:?}")))?;
@@ -1008,6 +1031,67 @@ pub fn run_suite(args: &[String], checks: &mut Vec<TestCheck>) {
         }
         Ok(format!(
             "while running: listed, bound and cgroup present; after exit: {path} removed, binding {} gone, not listed",
+            id.cgroup_id
+        ))
+    });
+
+    run_test(checks, "agent_max_runtime_stops_agent_and_children", || {
+        let start = Instant::now();
+        let mut child = rk_cmd(&[
+            "run",
+            "--profile",
+            "agent",
+            "--max-runtime",
+            "2s",
+            "--",
+            PROBE,
+            PROBE_FLAG,
+            "family",
+            "30000",
+        ])
+        .spawn()
+        .context("spawn agent with a max runtime")?;
+        let mut stdout = BufReader::new(child.stdout.take().context("agent stdout")?);
+        let mut line = String::new();
+        stdout.read_line(&mut line).context("read ident line")?;
+        let id = parse_ident(&line)?;
+        line.clear();
+        stdout.read_line(&mut line).context("read child line")?;
+        let grandchild: u32 = line
+            .trim()
+            .strip_prefix("child pid=")
+            .with_context(|| format!("no child pid in {line:?}"))?
+            .parse()
+            .context("child pid")?;
+        let mut rest = String::new();
+        let _ = stdout.read_to_string(&mut rest);
+        let out = finish(child, "agent with a max runtime")?;
+        let took = start.elapsed();
+        if out.status.code() != Some(124) {
+            bail!("expected rk run to exit 124: {}", text(&out));
+        }
+        // The probe holds for 30 s: well before that, the limit stopped it.
+        if took >= Duration::from_secs(20) {
+            bail!("rk run took {took:?} with a 2s limit");
+        }
+        if !String::from_utf8_lossy(&out.stderr).contains("max runtime (2s)") {
+            bail!("no max-runtime message: {}", text(&out));
+        }
+        if alive(grandchild) {
+            bail!("child {grandchild} of the agent survived the limit");
+        }
+        let path = format!("{CGROUP_FS}{}", id.cgroup);
+        if Path::new(&path).exists() {
+            bail!("{path} still exists after the limit");
+        }
+        if kernel_bindings(bpftool_ref)?.contains(&id.cgroup_id) {
+            bail!(
+                "binding for cgroup {} still in the kernel map",
+                id.cgroup_id
+            );
+        }
+        Ok(format!(
+            "stopped after {took:?} with exit 124; child {grandchild} gone, {path} removed, binding {} gone",
             id.cgroup_id
         ))
     });
